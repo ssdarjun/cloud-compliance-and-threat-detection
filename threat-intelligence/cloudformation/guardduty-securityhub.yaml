@@ -1,0 +1,155 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Native Threat Intelligence stack enabling AWS GuardDuty with protection plans
+  and integrating findings into AWS Security Hub with compliance standards.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment label.
+
+  FindingPublishingFrequency:
+    Type: String
+    Default: FIFTEEN_MINUTES
+    AllowedValues:
+      - FIFTEEN_MINUTES
+      - ONE_HOUR
+      - SIX_HOURS
+    Description: GuardDuty finding publishing interval for updated findings.
+
+  EnableFSBPStandard:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Subscribe to AWS Foundational Security Best Practices v1.0.0.
+
+  EnableCISStandard:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Subscribe to CIS AWS Foundations Benchmark v1.4.0.
+
+  ThreatIntelListS3Uri:
+    Type: String
+    Default: ""
+    Description: Optional S3 HTTPS URL to a TXT ThreatIntelSet file for GuardDuty.
+
+Conditions:
+  ShouldEnableFSBP: !Equals [!Ref EnableFSBPStandard, "true"]
+  ShouldEnableCIS: !Equals [!Ref EnableCISStandard, "true"]
+  HasThreatIntelList: !Not [!Equals [!Ref ThreatIntelListS3Uri, ""]]
+
+Resources:
+  GuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: !Ref FindingPublishingFrequency
+      Features:
+        - Name: S3_DATA_EVENTS
+          Status: ENABLED
+        - Name: EKS_AUDIT_LOGS
+          Status: ENABLED
+        - Name: EBS_MALWARE_PROTECTION
+          Status: ENABLED
+        - Name: RDS_LOGIN_EVENTS
+          Status: ENABLED
+        - Name: LAMBDA_NETWORK_LOGS
+          Status: ENABLED
+        - Name: RUNTIME_MONITORING
+          Status: ENABLED
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Scope
+          Value: native-threat-intelligence
+
+  CustomThreatIntelSet:
+    Type: AWS::GuardDuty::ThreatIntelSet
+    Condition: HasThreatIntelList
+    Properties:
+      Activate: true
+      DetectorId: !Ref GuardDutyDetector
+      Format: TXT
+      Location: !Ref ThreatIntelListS3Uri
+      Name: !Sub "custom-threat-intel-${Environment}"
+
+  SecurityHubAccount:
+    Type: AWS::SecurityHub::Hub
+    Properties:
+      AutoEnableControls: true
+      ControlFindingGenerator: SECURITY_CONTROL
+      EnableDefaultStandards: false
+      Tags:
+        Environment: !Ref Environment
+        Scope: native-threat-intelligence
+
+  GuardDutyProductSubscription:
+    Type: AWS::SecurityHub::ProductSubscription
+    DependsOn:
+      - SecurityHubAccount
+      - GuardDutyDetector
+    Properties:
+      ProductArn: !Sub "arn:${AWS::Partition}:securityhub:${AWS::Region}::product/aws/guardduty"
+
+  FSBPStandardSubscription:
+    Type: AWS::SecurityHub::Standard
+    Condition: ShouldEnableFSBP
+    DependsOn: SecurityHubAccount
+    Properties:
+      StandardsArn: !Sub "arn:${AWS::Partition}:securityhub:${AWS::Region}::standards/aws-foundational-security-best-practices/v/1.0.0"
+
+  CISStandardSubscription:
+    Type: AWS::SecurityHub::Standard
+    Condition: ShouldEnableCIS
+    DependsOn: SecurityHubAccount
+    Properties:
+      StandardsArn: !Sub "arn:${AWS::Partition}:securityhub:${AWS::Region}::standards/cis-aws-foundations-benchmark/v/1.4.0"
+
+  HighSeverityGuardDutyInsight:
+    Type: AWS::SecurityHub::Insight
+    DependsOn: GuardDutyProductSubscription
+    Properties:
+      Name: !Sub "High and Critical GuardDuty Findings (${Environment})"
+      GroupByAttribute: ResourceId
+      Filters:
+        ProductName:
+          - Comparison: EQUALS
+            Value: GuardDuty
+        SeverityLabel:
+          - Comparison: EQUALS
+            Value: HIGH
+          - Comparison: EQUALS
+            Value: CRITICAL
+        WorkflowStatus:
+          - Comparison: EQUALS
+            Value: NEW
+        RecordState:
+          - Comparison: EQUALS
+            Value: ACTIVE
+
+Outputs:
+  GuardDutyDetectorId:
+    Description: Enabled AWS GuardDuty Detector ID.
+    Value: !Ref GuardDutyDetector
+
+  SecurityHubArn:
+    Description: Enabled AWS Security Hub ARN.
+    Value: !Ref SecurityHubAccount
+
+  GuardDutyProductSubscriptionArn:
+    Description: GuardDuty Security Hub product subscription ARN.
+    Value: !Ref GuardDutyProductSubscription
+
+  HighSeverityInsightArn:
+    Description: Security Hub Insight ARN for High/Critical GuardDuty findings.
+    Value: !Ref HighSeverityGuardDutyInsight
