@@ -1,0 +1,41 @@
+{
+  "policy_version": "1.0",
+  "required_tags": [
+    "Environment",
+    "Owner",
+    "ManagedBy"
+  ],
+  "ignore_drift_fields": [
+    "lastModified",
+    "updatedAt",
+    "etag",
+    "requestId"
+  ],
+  "network": {
+    "disallowed_public_cidrs": [
+      "0.0.0.0/0",
+      "::/0"
+    ],
+    "restricted_ports": [
+      22,
+      23,
+      3389,
+      3306,
+      5432,
+      6379,
+      27017
+    ]
+  },
+  "storage": {
+    "require_s3_encryption": true,
+    "require_s3_public_access_block": true,
+    "require_ebs_encryption": true
+  },
+  "identity": {
+    "require_iam_user_mfa": true
+  },
+  "logging": {
+    "require_cloudtrail_multi_region": true,
+    "require_cloudtrail_log_validation": true
+  }
+}

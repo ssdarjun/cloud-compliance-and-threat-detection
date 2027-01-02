@@ -1,0 +1,204 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AWS Config compliance baseline and cloud resource drift detection stack with
+  managed security rules and EventBridge non-compliance alerts.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  DeliveryFrequency:
+    Type: String
+    Default: Six_Hours
+    AllowedValues:
+      - One_Hour
+      - Three_Hours
+      - Six_Hours
+      - Twelve_Hours
+      - TwentyFour_Hours
+
+  NotificationTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional SNS Topic ARN for AWS Config non-compliance alerts.
+
+Conditions:
+  HasNotificationTopic: !Not [!Equals [!Ref NotificationTopicArn, ""]]
+
+Resources:
+  ConfigSnapshotBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "aws-config-compliance-${AWS::AccountId}-${AWS::Region}-${Environment}"
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  ConfigServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "aws-config-compliance-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWS_ConfigRole"
+      Policies:
+        - PolicyName: ConfigBucketDelivery
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketAcl
+                  - s3:ListBucket
+                Resource: !GetAtt ConfigSnapshotBucket.Arn
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${ConfigSnapshotBucket.Arn}/AWSLogs/${AWS::AccountId}/Config/*"
+                Condition:
+                  StringEquals:
+                    s3:x-amz-acl: bucket-owner-full-control
+
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Properties:
+      Name: !Sub "compliance-recorder-${Environment}"
+      RoleARN: !GetAtt ConfigServiceRole.Arn
+      RecordingGroup:
+        AllSupported: true
+        IncludeGlobalResourceTypes: true
+
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    DependsOn: ConfigRecorder
+    Properties:
+      Name: !Sub "compliance-delivery-${Environment}"
+      S3BucketName: !Ref ConfigSnapshotBucket
+      SnsTopicARN: !If [HasNotificationTopic, !Ref NotificationTopicArn, !Ref "AWS::NoValue"]
+      ConfigSnapshotDeliveryProperties:
+        DeliveryFrequency: !Ref DeliveryFrequency
+
+  RuleRestrictedSSH:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigDeliveryChannel
+    Properties:
+      ConfigRuleName: !Sub "restricted-ssh-${Environment}"
+      Description: Prohibits unrestricted incoming SSH traffic (0.0.0.0/0 or ::/0).
+      Source:
+        Owner: AWS
+        SourceIdentifier: INCOMING_SSH_DISABLED
+
+  RuleS3PublicReadProhibited:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigDeliveryChannel
+    Properties:
+      ConfigRuleName: !Sub "s3-public-read-prohibited-${Environment}"
+      Description: Ensures S3 buckets do not allow public read access.
+      Source:
+        Owner: AWS
+        SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED
+
+  RuleS3EncryptionEnabled:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigDeliveryChannel
+    Properties:
+      ConfigRuleName: !Sub "s3-encryption-enabled-${Environment}"
+      Description: Ensures S3 buckets have server-side encryption enabled.
+      Source:
+        Owner: AWS
+        SourceIdentifier: S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED
+
+  RuleEncryptedVolumes:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigDeliveryChannel
+    Properties:
+      ConfigRuleName: !Sub "encrypted-volumes-${Environment}"
+      Description: Ensures attached EBS volumes are encrypted.
+      Source:
+        Owner: AWS
+        SourceIdentifier: ENCRYPTED_VOLUMES
+
+  RuleRootAccountMfa:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigDeliveryChannel
+    Properties:
+      ConfigRuleName: !Sub "root-account-mfa-${Environment}"
+      Description: Ensures MFA is enabled for the root AWS account.
+      Source:
+        Owner: AWS
+        SourceIdentifier: ROOT_ACCOUNT_MFA_ENABLED
+
+  RuleCloudTrailLogValidation:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigDeliveryChannel
+    Properties:
+      ConfigRuleName: !Sub "cloudtrail-log-validation-${Environment}"
+      Description: Ensures CloudTrail log file integrity validation is enabled.
+      Source:
+        Owner: AWS
+        SourceIdentifier: CLOUD_TRAIL_LOG_FILE_VALIDATION_ENABLED
+
+  RuleCloudFormationDriftCheck:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigDeliveryChannel
+    Properties:
+      ConfigRuleName: !Sub "cloudformation-stack-drift-${Environment}"
+      Description: Tracks CloudFormation stacks that have drifted from template definitions.
+      Source:
+        Owner: AWS
+        SourceIdentifier: CLOUDFORMATION_STACK_DRIFT_DETECTION_CHECK
+
+  ConfigNonCompliantRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "config-compliance-drift-alert-${Environment}"
+      Description: Captures AWS Config compliance changes transitioning to NON_COMPLIANT.
+      EventPattern:
+        source:
+          - aws.config
+        detail-type:
+          - Config Rules Compliance Change
+        detail:
+          messageType:
+            - ComplianceChangeNotification
+          newEvaluationResult:
+            complianceType:
+              - NON_COMPLIANT
+      Targets: !If
+        - HasNotificationTopic
+        - - Id: ComplianceAlertsSNS
+            Arn: !Ref NotificationTopicArn
+        - !Ref "AWS::NoValue"
+
+Outputs:
+  ConfigSnapshotBucketName:
+    Description: Encrypted S3 bucket storing AWS Config snapshots.
+    Value: !Ref ConfigSnapshotBucket
+
+  ConfigRecorderName:
+    Description: Deployed AWS Config configuration recorder name.
+    Value: !Ref ConfigRecorder
+
+  ConfigNonCompliantRuleArn:
+    Description: EventBridge rule ARN for AWS Config non-compliance transitions.
+    Value: !GetAtt ConfigNonCompliantRule.Arn
