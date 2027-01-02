@@ -1,0 +1,14 @@
+{
+  "source": ["aws.cloudtrail", "aws.s3"],
+  "detail-type": ["AWS API Call via CloudTrail"],
+  "detail": {
+    "eventName": [
+      "StopLogging",
+      "DeleteTrail",
+      "UpdateTrail",
+      "DeleteBucketPublicAccessBlock",
+      "PutBucketPublicAccessBlock",
+      "PutBucketPolicy"
+    ]
+  }
+}

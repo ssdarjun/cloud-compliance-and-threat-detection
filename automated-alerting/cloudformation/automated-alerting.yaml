@@ -1,0 +1,265 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Automated security alerting stack coupling EventBridge anomaly rules with an
+  encrypted SNS topic, SQS DLQ, and a Lambda webhook dispatcher.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email endpoint for SNS alerts.
+
+  WebhookUrl:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Optional HTTPS webhook URL (Slack, PagerDuty, MS Teams, or generic).
+
+  WebhookProvider:
+    Type: String
+    Default: slack
+    AllowedValues:
+      - slack
+      - pagerduty
+      - teams
+      - generic
+
+  MinAlertSeverity:
+    Type: String
+    Default: HIGH
+    AllowedValues:
+      - LOW
+      - MEDIUM
+      - HIGH
+      - CRITICAL
+
+  LambdaCodeBucket:
+    Type: String
+    Default: ""
+    Description: Optional S3 bucket containing alert_router.zip (uses inline stub handler if empty).
+
+  LambdaCodeKey:
+    Type: String
+    Default: alert_router.zip
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasLambdaS3Code: !Not [!Equals [!Ref LambdaCodeBucket, ""]]
+
+Resources:
+  AlertsKmsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub "CMK for security alerting SNS topic and DLQ (${Environment})"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+
+  SecurityAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "security-anomaly-alerts-${Environment}"
+      KmsMasterKeyId: !Ref AlertsKmsKey
+
+  SecurityAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref SecurityAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AlertRouterDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "security-alert-router-dlq-${Environment}"
+      KmsMasterKeyId: !Ref AlertsKmsKey
+      MessageRetentionPeriod: 1209600
+
+  AlertRouterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "security-alert-router-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AlertRouterExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "*"
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref SecurityAlertsTopic
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt AlertRouterDLQ.Arn
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt AlertsKmsKey.Arn
+
+  AlertRouterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "security-alert-router-${Environment}"
+      Description: Evaluates high-severity anomalies and dispatches alerts to SNS and webhooks.
+      Runtime: python3.12
+      Handler: alert_router.lambda_handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt AlertRouterRole.Arn
+      DeadLetterConfig:
+        TargetArn: !GetAtt AlertRouterDLQ.Arn
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          SNS_TOPIC_ARN: !Ref SecurityAlertsTopic
+          WEBHOOK_URL: !Ref WebhookUrl
+          WEBHOOK_PROVIDER: !Ref WebhookProvider
+          MIN_ALERT_SEVERITY: !Ref MinAlertSeverity
+      Code: !If
+        - HasLambdaS3Code
+        - S3Bucket: !Ref LambdaCodeBucket
+          S3Key: !Ref LambdaCodeKey
+        - ZipFile: |
+            import json, os, boto3
+            def lambda_handler(event, context):
+                sns = boto3.client("sns")
+                sns.publish(
+                    TopicArn=os.environ["SNS_TOPIC_ARN"],
+                    Subject="Security Anomaly Alert",
+                    Message=json.dumps(event, indent=2),
+                )
+                return {"status": "forwarded"}
+
+  SecurityGroupOpenIngressRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "security-alert-sg-open-ingress-${Environment}"
+      Description: Detects EC2 security group modifications for 0.0.0.0/0 and ::/0 inspection.
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - ec2.amazonaws.com
+          eventName:
+            - AuthorizeSecurityGroupIngress
+            - AuthorizeSecurityGroupEgress
+            - ModifySecurityGroupRules
+      Targets:
+        - Id: AlertRouterLambda
+          Arn: !GetAtt AlertRouterFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt AlertRouterDLQ.Arn
+
+  GuardDutyHighSeverityRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "security-alert-guardduty-high-${Environment}"
+      Description: Detects GuardDuty findings with severity >= 7.
+      EventPattern:
+        source:
+          - aws.guardduty
+        detail-type:
+          - GuardDuty Finding
+        detail:
+          severity:
+            - numeric:
+                - ">="
+                - 7
+      Targets:
+        - Id: AlertRouterLambda
+          Arn: !GetAtt AlertRouterFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt AlertRouterDLQ.Arn
+
+  CloudTrailAndS3TamperingRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "security-alert-cloudtrail-s3-tampering-${Environment}"
+      Description: Detects CloudTrail logging disruption and S3 public access block tampering.
+      EventPattern:
+        source:
+          - aws.cloudtrail
+          - aws.s3
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventName:
+            - StopLogging
+            - DeleteTrail
+            - UpdateTrail
+            - DeleteBucketPublicAccessBlock
+            - PutBucketPublicAccessBlock
+            - PutBucketPolicy
+      Targets:
+        - Id: AlertRouterLambda
+          Arn: !GetAtt AlertRouterFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt AlertRouterDLQ.Arn
+
+  AllowEventBridgeInvokeSG:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertRouterFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SecurityGroupOpenIngressRule.Arn
+
+  AllowEventBridgeInvokeGuardDuty:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertRouterFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt GuardDutyHighSeverityRule.Arn
+
+  AllowEventBridgeInvokeTampering:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertRouterFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CloudTrailAndS3TamperingRule.Arn
+
+Outputs:
+  SecurityAlertsTopicArn:
+    Description: Encrypted SNS topic ARN for security anomaly notifications.
+    Value: !Ref SecurityAlertsTopic
+
+  AlertRouterFunctionArn:
+    Description: Lambda function ARN handling EventBridge anomaly alerts.
+    Value: !GetAtt AlertRouterFunction.Arn
+
+  AlertRouterDLQArn:
+    Description: SQS DLQ ARN for failed alert dispatches.
+    Value: !GetAtt AlertRouterDLQ.Arn
